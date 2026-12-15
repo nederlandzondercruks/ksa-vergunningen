@@ -2,14 +2,19 @@
 
 Elke rij is een gebeurtenis (vergunning verleend, vervolgvergunning, ingetrokken, geweigerd) met een bron_url op
 kansspelautoriteit.nl en een controle_zin die op die pagina moet staan. Het programma leest de pagina's, zoekt de zin en
-schrijft het resultaat naar data/status.json. Het wijzigt data/vergunningen.json nooit en zoekt zelf geen nieuwe
-gebeurtenissen: een mens leest het bericht en voegt de rij toe, met bron en controle_zin.
+schrijft het resultaat naar data/status.json. Het wijzigt data/vergunningen.json alleen met --nieuwe-rijen, en dan alleen
+door rijen toe te voegen voor een nieuw bericht dat één houder en een verleende vergunning noemt; een mens vult merken en
+geldigheid aan en leest alle andere berichten.
 
 Gebruik:
   python -I scripts/bijwerken.py --valideer                 opbouw controleren, zonder netwerk
   python -I scripts/bijwerken.py --controleer               bronnen lezen en data/status.json schrijven
   python -I scripts/bijwerken.py --controleer --map <map>   opgeslagen pagina's (map met _log.tsv) lezen in plaats van het web
   python -I scripts/bijwerken.py --csv                      data/vergunningen.csv opnieuw maken
+  python -I scripts/bijwerken.py --controleer --nieuwe-rijen  ook de nieuwslijst van de KSA lezen: een bericht met één houder en een
+                                                            verleende vergunning wordt een rij (merken en geldigheid leeg, met een
+                                                            opmerking); andere berichten over vergunningen worden als KANDIDAAT
+                                                            gemeld voor een mens
 
 Alleen de standaardbibliotheek. Hoogstens 1 verzoek per seconde, een eigen User-Agent, robots.txt gevolgd. Een site die
 geautomatiseerd lezen verbiedt, lezen we niet.
@@ -122,6 +127,91 @@ def schrijf_csv(rijen, pad):
             w.writerow([";".join(r[v]) if v == "domeinen" else r[v] for v in VELDEN])
 
 
+def schrijf_rijen(rijen, pad):
+    """Zelfde opmaak als het bestand al had: één rij per regel, zonder spaties, zodat alleen nieuwe rijen als verschil tellen."""
+    tekst = "[\n" + ",\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in rijen) + "\n]\n"
+    pathlib.Path(pad).write_bytes(tekst.encode("utf-8"))
+
+
+# ---------- nieuwe berichten zoeken (alleen titels die de houder eenduidig noemen worden een rij; de rest gaat naar een mens) ----------
+NIEUWS = "https://" + HOST + "/nieuws"
+MAX_NIEUWSPAGINAS = 60
+TITELS = [
+    (re.compile(r"^(?P<h>.+?) nieuwe (?:Koa-)?vergunninghouder$"), "verleend", "verleend"),
+    (re.compile(r"^Ksa verleent (?:Koa-)?vergunning aan (?P<h>.+)$"), "verleend", "verleend"),
+    (re.compile(r"^Vervolgvergunning (?P<h>.+?) voor online gokaanbod verleend$"), "vervolgvergunning_verleend", "vervolg"),
+]
+LIJKT_OP_VERGUNNING = re.compile(r"vergunning|vergunninghouder", re.I)
+GEBEURT = re.compile(r"verleend|verleent|ingetrokken|intrekking|geweigerd|weigering|nieuwe|opnieuw", re.I)
+GEEN_ONLINE_VERGUNNING = re.compile(r"loterij|monopolie|totalisator|exploitatie|behendigheid|speelautomaat|reclame|boete|dwangsom|spreekt|waarschuwt|beleidsregel|gunnings|oplichting", re.I)
+NOTITIE_AUTO = "Automatisch toegevoegd uit de titel van het bericht; merken, domeinen en geldigheid zijn nog niet aangevuld."
+
+
+def lees_nieuwslijst(raw):
+    uit = []
+    for a in re.findall(r'(?s)<article class="node node--news node--teaser.*?</article>', raw):
+        link = re.search(r'href="([^"]+)"', a)
+        titel = re.search(r'node--teaser__link"[^>]*>(.*?)</a>', a, re.S)
+        dag = re.search(r'datetime="(\d{4}-\d\d-\d\d)', a)
+        if link and titel and dag:
+            uit.append({"url": urllib.parse.urljoin("https://" + HOST + "/", html.unescape(link.group(1))),
+                        "titel": " ".join(html.unescape(re.sub(r"<[^>]+>", "", titel.group(1))).split()), "datum": dag.group(1)})
+    return uit
+
+
+def titel_gebeurtenis(titel):
+    """(gebeurtenis, houder, id-eind) als de titel één houder en een verleende vergunning noemt, anders None."""
+    for p, gebeurtenis, eind in TITELS:
+        m = p.match(titel)
+        if m and "�" not in m.group("h"):
+            return gebeurtenis, m.group("h").strip(), eind
+    return None
+
+
+def maak_nieuwe_rij(it, gebeurtenis, houder, eind, vandaag):
+    slug = re.sub(r"[^a-z0-9]+", "-", houder.lower()).strip("-")
+    return {"id": "%s-%s-%s" % (it["datum"][:4], slug, eind), "datum": it["datum"], "datum_soort": "bekendgemaakt", "gebeurtenis": gebeurtenis,
+            "houder": houder, "merken": "", "domeinen": [], "geldig_van": "", "geldig_tot": "", "bron_titel": "Bericht: " + it["titel"],
+            "bron_url": it["url"], "gepubliceerd_op": it["datum"], "controle_zin": houder, "gelezen_op": vandaag, "opmerking": NOTITIE_AUTO}
+
+
+def zoek_nieuw(rijen, lees, vandaag, max_paginas=MAX_NIEUWSPAGINAS):
+    """Leest de nieuwslijst van de KSA tot de datum van de laatste rij. Geeft (nieuwe rijen, kandidaten voor een mens, fouten)."""
+    grens = max(r["gepubliceerd_op"] for r in rijen)
+    bekend = {r["bron_url"] for r in rijen}
+    items, fouten = [], []
+    for p in range(max_paginas):
+        status, tekst = lees("%s?page=%d" % (NIEUWS, p))
+        if status != 200:
+            fouten.append("nieuwslijst pagina %d: %s" % (p, status))
+            break
+        lijst = lees_nieuwslijst(tekst)
+        if not lijst:
+            break
+        items += lijst
+        if min(i["datum"] for i in lijst) < grens:
+            break
+    nieuw, kandidaten, ids = [], [], {r["id"] for r in rijen}
+    for it in items:
+        if it["datum"] < grens or it["url"] in bekend:
+            continue
+        g = titel_gebeurtenis(it["titel"])
+        if g:
+            status, tekst = lees(it["url"])
+            rij = maak_nieuwe_rij(it, *g, vandaag)
+            houder_bekend = any(r["houder"] == g[1] and r["gebeurtenis"] == g[0] for r in rijen)
+            if status == 200 and normaal(g[1]) in zichtbaar(tekst) and rij["id"] not in ids and not houder_bekend:
+                nieuw.append(rij)
+                ids.add(rij["id"])
+                continue
+            if status != 200:
+                fouten.append("%s: %s" % (it["url"], status))
+            kandidaten.append(it)
+        elif LIJKT_OP_VERGUNNING.search(it["titel"]) and GEBEURT.search(it["titel"]) and not GEEN_ONLINE_VERGUNNING.search(it["titel"]):
+            kandidaten.append(it)
+    return nieuw, kandidaten, fouten
+
+
 class Lezer:
     """1 verzoek per seconde, robots.txt gevolgd, desnoods via curl en een socks-proxy."""
 
@@ -190,7 +280,7 @@ class Lezer:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    for k in ("--valideer", "--controleer", "--csv"):
+    for k in ("--valideer", "--controleer", "--csv", "--nieuwe-rijen"):
         ap.add_argument(k, action="store_true")
     ap.add_argument("--map")
     a = ap.parse_args(argv)
@@ -204,6 +294,20 @@ def main(argv=None):
         return 1 if f else 0
     if a.controleer:
         lezer = Lezer(a.map)
+        if a.nieuwe_rijen:
+            nieuw, kandidaten, zoekfouten = zoek_nieuw(rijen, lezer.get, dt.date.today().isoformat())
+            for k in kandidaten:
+                print("KANDIDAAT\t%s\t%s\t%s" % (k["datum"], k["url"], k["titel"]))
+            for f in zoekfouten:
+                print("FOUT\t" + f)
+            if nieuw and valideer(rijen + nieuw):
+                print("FOUT\tnieuwe rijen zijn niet geldig, niet geschreven: " + "; ".join(valideer(rijen + nieuw)[:3]))
+                nieuw = []
+            if nieuw:
+                rijen = rijen + nieuw
+                schrijf_rijen(rijen, DATA / "vergunningen.json")
+                schrijf_csv(rijen, DATA / "vergunningen.csv")
+                print("nieuwe rijen: %d (%s)" % (len(nieuw), ", ".join(r["id"] for r in nieuw)))
         res = []
         for r in rijen:
             res.append(controleer_rij(r, lezer.get))

@@ -34,11 +34,14 @@ Per rij:
 ## Zo is de tabel opgebouwd
 
 Een mens leest het bericht van de KSA, schrijft de rij in eigen woorden en voegt de zin toe waarmee het bericht te controleren
-is. Het programma schrijft nooit een rij. Het leest de berichten en zegt alleen als er iets niet meer klopt.
+is. Het programma leest de berichten en zegt als er iets niet meer klopt. Met `--nieuwe-rijen` leest het ook de nieuwslijst van de
+KSA: een nieuw bericht dat één houder en een verleende vergunning noemt, wordt een rij met de houder uit de titel en een opmerking
+dat merken en geldigheid nog ontbreken. Andere berichten over vergunningen meldt het als kandidaat; een mens leest ze en schrijft de rij.
 
 ```
 python -I scripts/bijwerken.py --valideer       # opbouw controleren, zonder netwerk
 python -I scripts/bijwerken.py --controleer     # elk bericht lezen en de controlezin zoeken
+python -I scripts/bijwerken.py --controleer --nieuwe-rijen   # ook nieuwe berichten zoeken en toevoegen
 python -I scripts/bijwerken.py --csv            # de CSV opnieuw maken
 ```
 
