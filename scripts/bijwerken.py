@@ -37,7 +37,7 @@ import urllib.robotparser
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 USER_AGENT = "ocz-ksa-vergunningen/1.0 (open timeline of Dutch online gambling licences; https://onlinecasinozondercruks.io/ksa-vergunningen-tijdlijn/)"
-MIN_INTERVAL = 1.05
+MIN_INTERVAL = 3.0  # kansspelautoriteit.nl: hoogstens een verzoek per 3 seconden
 HOST = "kansspelautoriteit.nl"
 GEBEURTENISSEN = {"verleend", "vervolgvergunning_verleend", "ingetrokken_eigen_verzoek", "geweigerd_beslissing_bevestigd"}
 DATUMSOORTEN = {"ingang", "bekendgemaakt"}
@@ -220,6 +220,7 @@ class Lezer:
         proxy = __import__("os").environ.get("ALL_PROXY", "")
         self.via_curl = proxy.lower().startswith("socks")
         self.robots = {}
+        self.dicht, self.gezien = {}, {}  # host -> reden; adres -> antwoord
         self.map = None
         if map_:
             self.map = {}
@@ -247,21 +248,41 @@ class Lezer:
     def get(self, url):
         if self.map is not None:
             return self.map.get(url, (0, "niet opgeslagen"))
+        if url not in self.gezien:
+            self.gezien[url] = self._lees(url)
+        return self.gezien[url]
+
+    def _sluit(self, url, status):
+        """401/403/429, een weigerende robots.txt of geen antwoord: deze host vragen we deze run niet meer."""
+        host = urllib.parse.urlparse(url).netloc
+        if status not in (0, 401, 403, 429, "robots") or host in self.dicht:
+            return
+        if status:
+            print("refused: %s %s" % (host, status), flush=True)
+        self.dicht[host] = "host overgeslagen: " + ("HTTP %s" % status if status else "geen antwoord")
+
+    def _lees(self, url):
         p = urllib.parse.urlparse(url)
         host = p.scheme + "://" + p.netloc
+        if p.netloc in self.dicht:
+            return 0, self.dicht[p.netloc]
         if host not in self.robots:
             st, txt = self._ophalen(host + "/robots.txt")
+            self._sluit(url, st)
             rp = urllib.robotparser.RobotFileParser()
             rp.parse(txt.splitlines() if st == 200 else [])
             blokken = re.split(r"\n\s*\n", txt if st == 200 else "")
             noemt = any(re.search(r"(?im)^disallow:\s*\S", b) and any(re.search(r"claude|anthropic|gpt|ccbot|perplexity|bytespider", a, re.I) for a in re.findall(r"(?im)^user-agent:\s*(\S+)", b) if a != "*") for b in blokken)
             self.robots[host] = None if (st >= 500 or st == 0 or noemt) else rp
         rp = self.robots[host]
+        if p.netloc in self.dicht:
+            return 0, self.dicht[p.netloc]
         if rp is None or not rp.can_fetch(USER_AGENT, url):
+            self._sluit(url, "robots")
             return 403, "robots.txt verbiedt dit of geeft een serverfout"
-        if url.lower().endswith(".pdf"):
-            return self._kop(url)
-        return self._ophalen(url)
+        uit = self._kop(url) if url.lower().endswith(".pdf") else self._ophalen(url)
+        self._sluit(url, uit[0])
+        return uit
 
     def _kop(self, url):
         """Voor een pdf alleen de statuscode, geen inhoud."""
